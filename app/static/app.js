@@ -2,7 +2,7 @@
 const $ = (selector) => document.querySelector(selector);
 const icon = (name) => `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const escapeHTML = (value) => String(value).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const state = {source:'link', length:30, count:3, captions:true, jobs:[], activeId:null, view:'create', file:null, submitting:false};
+const state = {source:'link', length:30, count:3, captions:true, jobs:[], downloads:[], activeId:null, view:'create', file:null, submitting:false};
 let polling = null;
 let account = null;
 let config = {};
@@ -11,7 +11,6 @@ function toast(message) { $('#toast').textContent = message; $('#toast').hidden 
 async function api(path, options = {}) {
   const response = await fetch(path, options);
   if (!response.ok) {
-    if (response.status === 402) $('#pricing-dialog').showModal();
     let message = `Request failed (${response.status}). Please try again.`;
     try { const data = await response.json(); message = typeof data.detail === 'string' ? data.detail : data.detail?.[0]?.msg?.replace(/^Value error, /, '') || message; } catch { /* Non-JSON server response. */ }
     throw new Error(message);
@@ -52,18 +51,24 @@ const dropZone = $('#drop-zone');
 ['dragenter','dragover'].forEach((name) => dropZone.addEventListener(name, (event) => { event.preventDefault(); dropZone.classList.add('dragging'); }));
 ['dragleave','drop'].forEach((name) => dropZone.addEventListener(name, (event) => { event.preventDefault(); dropZone.classList.remove('dragging'); }));
 dropZone.addEventListener('drop', (event) => { if (event.dataTransfer.files[0]) setFile(event.dataTransfer.files[0]); });
-function showView(view) {
+const viewLabels = {create:'Create clips', library:'My clips', downloads:'Download Shorts'};
+function showView() {
+  const view = location.hash === '#downloads' ? 'downloads' : location.hash === '#my-clips' ? 'library' : 'create';
   state.view = view;
-  $('#create-view').hidden = view !== 'create'; $('#library-view').hidden = view !== 'library';
-  $('#nav-create').classList.toggle('active', view === 'create'); $('#nav-library').classList.toggle('active', view === 'library');
-  $('#page-label').textContent = view === 'create' ? 'Create clips' : 'My clips';
+  for (const key of Object.keys(viewLabels)) {
+    $(`#${key}-view`).hidden = view !== key;
+    $(`#nav-${key}`).classList.toggle('active', view === key);
+  }
+  $('#page-label').textContent = viewLabels[view];
+  $('#results-section').hidden = view === 'downloads';
   $('#view-all').hidden = view === 'library';
-  renderJobs(); window.scrollTo({top:0, behavior:'smooth'});
+  renderJobs();
+  window.scrollTo({top:0});
 }
-$('#nav-create').onclick = () => showView('create');
-$('#nav-library').onclick = () => showView('library');
-$('#library-create').onclick = () => showView('create');
-$('#view-all').onclick = () => showView('library');
+window.addEventListener('hashchange', showView);
+$('#nav-create').onclick = $('#library-create').onclick = () => { location.hash = ''; };
+$('#nav-library').onclick = $('#view-all').onclick = () => { location.hash = 'my-clips'; };
+$('#nav-downloads').onclick = () => { location.hash = 'downloads'; };
 const help = $('#help-dialog');
 ['#nav-help','#top-help','#learn-more'].forEach((id) => $(id).onclick = () => help.showModal());
 document.querySelectorAll('.close-dialog,.close-help').forEach((button) => button.onclick = () => help.close());
@@ -75,6 +80,21 @@ function sourceCard(job) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(id || '')) return '';
   return `<div class="source-preview"><a href="https://www.youtube.com/watch?v=${id}" target="_blank" rel="noopener noreferrer" aria-label="Watch original video"><img src="https://i.ytimg.com/vi/${id}/hqdefault.jpg" alt="Original YouTube video thumbnail" loading="lazy"></a><div><span class="source-eyebrow">SOURCE VIDEO</span><h4>${escapeHTML(job.title)}</h4><p>${escapeHTML(job.channel || 'YouTube')}${job.source_duration ? ' · '+time(job.source_duration) : ''}</p><a href="https://www.youtube.com/watch?v=${id}" target="_blank" rel="noopener noreferrer">Watch original on YouTube ↗</a></div></div>`;
 }
+function editingBrief(job) {
+  const settings = job.options;
+  if (!settings.prompt?.trim()) return '';
+  const {focus, avoid, window: range, hook} = job.direction || {};
+  const applied = [
+    range ? `Cut ${time(range[0])}–${time(range[1])}` : `Up to ${settings.count} clips, ${settings.length}s each`,
+    settings.framing === 'crop' ? 'Center crop' : 'Keep the whole picture',
+    settings.captions ? 'Captions on' : 'Captions off',
+    `${settings.resolution}p`,
+    focus && `Focus on “${focus}”`,
+    avoid && `Leave out “${avoid}”`,
+    hook && !range && 'Prefer strong openings',
+  ].filter(Boolean).join(' · ');
+  return `<details class="job-brief"><summary>Editing brief</summary><p>${escapeHTML(settings.prompt)}</p><p>${escapeHTML(applied)}</p></details>`;
+}
 function renderJobs() {
   const videoStates = new Map();
   document.querySelectorAll('#jobs-list video').forEach((video) => videoStates.set(video.dataset.key, {time:video.currentTime, paused:video.paused}));
@@ -85,10 +105,11 @@ function renderJobs() {
   $('#jobs-list').innerHTML = jobs.map((job) => `<article class="job-card" id="job-${job.id}">
     <div class="job-header"><div><h3>${escapeHTML(job.title)}</h3><span class="job-meta">${new Date(job.created).toLocaleDateString(undefined,{month:'short',day:'numeric'})} · ${job.options.length}s max · ${job.options.framing === 'fit' ? 'Blurred background' : 'Center crop'}${job.status === 'completed' ? ` · ${job.clips.length} clip${job.clips.length === 1 ? '' : 's'}` : ''}</span></div><div class="job-actions"><span class="status-pill ${job.status}">${escapeHTML(({completed:'Ready to share',failed:'Needs attention',queued:'In queue',uploading:'Uploading',processing:'Creating clips'})[job.status] || job.status)}</span>${['completed','failed'].includes(job.status) ? `<button class="delete-button" data-delete="${job.id}" aria-label="Delete ${escapeHTML(job.title)}">${icon('trash')}</button>` : ''}</div></div>
     ${sourceCard(job)}
+    ${editingBrief(job)}
     ${job.analyzed_duration && job.source_duration && job.analyzed_duration < job.source_duration ? `<p class="job-note">Analyzed first ${time(job.analyzed_duration)} of ${time(job.source_duration)}. Choose Entire video to search the full source.</p>` : ''}
     ${job.status === 'completed' ? `<p class="job-note">${job.options.speed === 'fast' ? 'Fast' : 'Balanced'} mode · ${job.options.resolution || 1080}p ${job.transcript_available ? ` · <a href="${fileURL(job.id,'transcript.txt')}" download>Download transcript</a>` : ''}</p>` : ''}
     ${job.status === 'failed' ? `<p class="job-error">${escapeHTML(job.message)}</p>` : ''}
-    ${job.status === 'completed' && !job.speech_detected ? '<p class="job-note">No speech was detected. Here’s an opening excerpt without captions.</p>' : ''}
+    ${job.status === 'completed' && !job.speech_detected ? '<p class="job-note">No speech was detected. The export has no spoken captions.</p>' : ''}
     ${['processing','queued','uploading'].includes(job.status) ? `<p class="job-note">${escapeHTML(job.message)} · ${job.progress}%</p>` : ''}
     ${job.clips.length ? `<div class="clip-grid">${job.clips.map((clip,index) => `<div class="clip-item"><video controls preload="none" playsinline poster="${fileURL(job.id,clip.poster)}" data-key="${job.id}-${index}" src="${fileURL(job.id,clip.file)}" aria-label="Clip ${index+1}: ${escapeHTML(clip.title)}"></video><h4>${escapeHTML(clip.title)}</h4><p>${time(clip.start)}–${time(clip.end)} · ${clip.duration}s<br>${escapeHTML(clip.reason)}</p><a class="download-link" href="${fileURL(job.id,clip.file)}?download=true" download>${icon('download')}Download MP4</a></div>`).join('')}</div>` : ''}
   </article>`).join('');
@@ -111,12 +132,56 @@ function updateProgress(job) {
   $('#progress-message').textContent = job.message; $('#progress-percent').textContent = `${job.progress}%`;
   $('#progress-bar').style.width = `${job.progress}%`;
 }
+const downloadPlatforms = {Youtube:'YouTube Shorts', Instagram:'Instagram Reels', SnapchatSpotlight:'Snapchat Spotlight'};
+const isActive = ({status}) => ['processing','queued','uploading'].includes(status);
+function renderDownloads() {
+  $('#downloads-empty').hidden = state.downloads.length > 0;
+  $('#download-list').innerHTML = state.downloads.map((job) => {
+    const id = encodeURIComponent(job.id);
+    const status = job.status === 'completed' ? 'Ready' : job.status === 'failed' ? 'Needs attention' : 'Preparing';
+    return `<article class="job-card"><div class="job-header"><div><h3>${escapeHTML(job.title)}</h3><span class="job-meta">${escapeHTML(downloadPlatforms[job.platform] || 'Public video')}</span></div><div class="job-actions"><span class="status-pill ${escapeHTML(job.status)}">${status}</span>${isActive(job) ? '' : `<button class="delete-button" data-remove-download="${id}" aria-label="Delete ${escapeHTML(job.title)}">${icon('trash')}</button>`}</div></div>
+    ${job.status === 'completed' ? `<p class="job-note"><a class="download-link" download href="/api/downloads/${id}/file">${icon('download')}Download MP4</a></p>` : `<p class="${job.status === 'failed' ? 'job-error' : 'job-note'}">${escapeHTML(job.message)}${isActive(job) ? ` · ${job.progress}%` : ''}</p>`}</article>`;
+  }).join('');
+}
+$('#download-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('#prepare-download');
+  if (button.disabled) return;
+  const input = $('#download-url');
+  const errorBox = $('#download-error');
+  button.disabled = true;
+  errorBox.hidden = true;
+  try {
+    const job = await api('/api/downloads', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url:input.value.trim()})
+    });
+    state.downloads.unshift(job);
+    input.value = '';
+    renderDownloads();
+    await refresh();
+  } catch (error) { errorBox.textContent = error.message; errorBox.hidden = false; }
+  finally { button.disabled = false; }
+});
+$('#download-list').addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-remove-download]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await api(`/api/downloads/${button.dataset.removeDownload}`, {method:'DELETE'});
+    state.downloads = state.downloads.filter((job) => encodeURIComponent(job.id) !== button.dataset.removeDownload);
+    renderDownloads();
+  } catch (error) { button.disabled = false; toast(error.message); }
+});
 async function refresh() {
   try {
-    const jobs = await api('/api/jobs');
+    const [jobs, downloads] = await Promise.all([api('/api/jobs'), api('/api/downloads')]);
+    if (JSON.stringify(downloads) !== JSON.stringify(state.downloads)) {
+      state.downloads = downloads;
+      renderDownloads();
+    }
     await updateAccount();
     if (JSON.stringify(jobs) !== JSON.stringify(state.jobs)) { state.jobs = jobs; renderJobs(); }
-    const active = jobs.find((job) => ['processing','queued','uploading'].includes(job.status));
+    const active = jobs.find(isActive);
     const previous = jobs.find((job) => job.id === state.activeId);
     if (previous && ['completed','failed'].includes(previous.status)) {
       toast(previous.status === 'completed' ? 'Your clips are ready! Preview and download them below.' : 'This video needs attention. See the project for details.');
@@ -126,22 +191,28 @@ async function refresh() {
     else { updateProgress(null); }
     $('#generate-button').disabled = state.submitting;
   } catch (error) { toast(`Studio connection lost. ${error.message}`); }
-  finally { clearTimeout(polling); polling = setTimeout(refresh, state.activeId ? 1800 : 12000); }
+  finally { clearTimeout(polling); polling = setTimeout(refresh, state.activeId || state.downloads.some(isActive) ? 1800 : 12000); }
 }
+document.querySelectorAll('[data-prompt]').forEach((button) => {
+  button.onclick = () => { $('#edit-prompt').value = button.dataset.prompt; $('#edit-prompt').focus(); };
+});
 $('#create-form').addEventListener('submit', async (event) => {
   event.preventDefault(); if (state.submitting) return;
   const errorBox = $('#form-error'); errorBox.hidden = true;
   try {
     const options = {length:state.length, count:state.count, framing:$('#framing').value, captions:state.captions, speed:$('#speed').value, analysis_minutes:Number($('#analysis-minutes').value), resolution:Number($('#resolution').value)};
+    const prompt = $('#edit-prompt').value.trim();
     let path = '/api/jobs'; let request;
     if (state.source === 'link') {
       const url = $('#youtube-url').value.trim(); if (!url) throw new Error('Add a YouTube link to get started.');
-      request = {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,url})};
+      request = {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,url,prompt})};
     } else {
       if (!state.file) throw new Error('Choose a video from your computer first.');
       if (config.max_bytes && state.file.size > config.max_bytes) throw new Error('This video exceeds this server’s upload limit.');
       path = '/api/uploads/stream?' + new URLSearchParams(options);
-      request = {method:'PUT',headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(state.file.name)},body:state.file};
+      const headers = {'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(state.file.name)};
+      if (prompt) headers['X-Edit-Prompt'] = encodeURIComponent(prompt);
+      request = {method:'PUT',headers,body:state.file};
     }
     state.submitting = true; $('#generate-button').disabled = true;
     $('#generate-button').innerHTML = `${icon('clock')}Sending your video…`;
@@ -154,6 +225,7 @@ $('#create-form').addEventListener('submit', async (event) => {
 });
 async function init() {
   updateCount();
+  showView();
   try {
     config = await api('/api/config');
     account = await api('/api/me');
@@ -161,7 +233,6 @@ async function init() {
     $('#auth-gate').hidden = false;
     $('#auth-note').textContent = 'This is a preview. The video service is not connected yet.';
     $('#system-status').textContent = 'Video service not connected';
-    $('#auth-plans').hidden = true;
     $('#generate-button').disabled = true;
     $('.app-shell').inert = true;
     ['#google-signin','#google-signup'].forEach(id => { $(id).removeAttribute('href'); $(id).setAttribute('aria-disabled','true'); });
@@ -175,8 +246,7 @@ async function init() {
     }
     return;
   }
-  await updateAccount();
-  try { const saved=JSON.parse(sessionStorage.getItem('clipstudio-qr')); if (saved?.id) openQR(saved); } catch { sessionStorage.removeItem('clipstudio-qr'); }
+  $('.app-shell').inert = false;
   await refresh();
   try {
     const health = await api('/api/health');
@@ -188,59 +258,14 @@ async function init() {
 async function updateAccount() {
   account = await api('/api/me');
   if (!account) { location.reload(); return; }
-  $('#account-label').textContent = account.local ? 'PRIVATE LOCAL MODE' : account.name;
-  $('#access-status').textContent = account.owner ? 'Owner account · always free' : account.local ? 'Private local mode · no billing' : account.unlimited ? 'Premium active · keep creating' : account.trial_available ? 'Your first video is on us.' : 'Trial complete. Choose your plan.';
-  $('#signout-button').hidden = !!account.local;
+  $('#account-label').textContent = account.name;
+  $('#signout-button').hidden = false;
+  $('#manage-subscription').hidden = !account.has_subscription;
 }
-function showPlans() {
-  $('#billing-note').textContent = account?.owner ? 'Your verified owner account is free, with no subscription needed.' : config.payments_ready ? 'Scan a UPI QR to pay. Premium activates after payment is confirmed.' : 'Payments are not activated yet. Please check back soon.';
-  document.querySelectorAll('[data-plan]').forEach(button=>button.disabled = !config.payments_ready || !!account?.unlimited || !!account?.local);
-  $('#manage-subscription').hidden = !account?.has_subscription;
-  $('#pricing-dialog').showModal();
-}
-['#plans-button','#sidebar-plans','#auth-plans'].forEach(id=>$(id).onclick=showPlans);
-$('#manage-subscription').onclick=async()=>{try{const r=await api('/api/billing/portal',{method:'POST'});location.href=r.url;}catch(e){toast(e.message);}};
-$('#close-pricing').onclick=()=>$('#pricing-dialog').close();
+$('#manage-subscription').onclick = async () => {
+  try { location.href = (await api('/api/billing/portal', {method:'POST'})).url; }
+  catch (error) { toast(error.message); }
+};
 $('#signout-button').onclick=async()=>{await api('/api/logout',{method:'POST'});location.reload();};
-let qrCurrent = null;
-let qrTimer = null;
-let qrPolling = false;
-async function updateQR() {
-  if (!qrCurrent || qrPolling) return;
-  const remaining = Math.max(0, Math.ceil(qrCurrent.expires - Date.now()/1000));
-  $('#qr-countdown').textContent = remaining ? `Expires in ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}` : 'QR expired';
-  if (!remaining) { $('#qr-image').hidden = true; $('.qr-image-wrap').hidden = true; $('#new-qr').hidden = false; $('#qr-status').textContent = 'This QR has expired. Choose a new one to pay.'; }
-  if (qrCurrent.nextPoll > Date.now()) return;
-  qrPolling = true; qrCurrent.nextPoll = Date.now() + 3000;
-  try {
-    const current = await api(`/api/billing/qr/${encodeURIComponent(qrCurrent.id)}`);
-    if (current.status === 'paid') {
-      clearInterval(qrTimer); qrCurrent = null; sessionStorage.removeItem('clipstudio-qr');
-      $('#qr-image').hidden = true; $('.qr-image-wrap').hidden = true; $('#qr-countdown').textContent = '';
-      $('#qr-status').textContent = 'Premium activated!'; $('#new-qr').hidden = true;
-      await updateAccount();
-    }
-  } catch (error) { $('#qr-status').textContent = `Waiting for confirmation. ${error.message}`; }
-  finally { qrPolling = false; }
-}
-function openQR(result) {
-  qrCurrent = {...result, nextPoll:0};
-  sessionStorage.setItem('clipstudio-qr', JSON.stringify(result));
-  $('#qr-title').textContent = `Pay ₹${(result.amount/100).toLocaleString('en-IN')} · ${result.plan === 'monthly' ? 'one month' : 'one year'}`;
-  $('#qr-image').src = result.image_url; $('#qr-image').hidden = false; $('.qr-image-wrap').hidden = false;
-  $('#new-qr').hidden = true; $('#qr-status').textContent = 'Waiting for payment confirmation…';
-  if ($('#pricing-dialog').open) $('#pricing-dialog').close();
-  if (!$('#qr-dialog').open) $('#qr-dialog').showModal();
-  clearInterval(qrTimer); updateQR(); qrTimer = setInterval(updateQR, 1000);
-}
-$('#close-qr').onclick=()=>$('#qr-dialog').close();
-$('#new-qr').onclick=()=>{ clearInterval(qrTimer); qrCurrent=null; sessionStorage.removeItem('clipstudio-qr'); $('#qr-dialog').close(); showPlans(); };
-document.querySelectorAll('[data-plan]').forEach(button=>button.onclick=async()=>{
-  if (!account) { location.href='/auth/google'; return; }
-  button.disabled=true;
-  try { const result=await api('/api/billing/qr',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan:button.dataset.plan})}); openQR(result); }
-  catch(error) { toast(error.message);button.disabled=false; }
-});
 if (new URLSearchParams(location.search).get('login') === 'failed') toast('Google sign-in could not finish. Please try again.');
-if (new URLSearchParams(location.search).get('payment') === 'received') toast('Payment received by checkout. Access updates after server confirmation.');
 init().catch(error=>toast(error.message));

@@ -10,7 +10,19 @@
 
 <!-- coderabbit-ai-generated-section:v1:e0054e2f3e1a0dc439000e165b9ed8487240108a3c41e3ebbc5f60bdb09c7b6c -->
 
-A video clipping studio with Google-only accounts, one free successfully processed video per account, and INR plans: ₹100 for one month or ₹1,000 for one year. The verified owner email `xamoxm366@gmail.com` always has free access. Speech recognition runs on your server; processing does not call a paid AI API.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:15a55c9181c41c8c7532f4f4717d213572812163452a9ecd808bc4fed6462d7d -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f07f8d330fb9836e27830ccdbb55684fcc21a51eb6a10f4d33ed785a082793d8 -->
+
+Clipstudio creates vertical Shorts from YouTube videos and uploads, and saves public YouTube Shorts, Instagram Reels, and Snapchat Spotlight videos as MP4s. Everyone signs in with Google. Both tools are free. The built-in clip editor and Whisper run on the server without an external AI API.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -30,7 +42,13 @@ Source cards now show the YouTube thumbnail, title, channel and duration, with a
 
 <!-- coderabbit-ai-generated-section:v1:32505da5b28d5c1c45ae5a187de52b00e41050aa337f2f579aa29e5b37a3de2b -->
 
-For this accounts update, stop the server, replace application files and the dependency manifests, keep your `data` folder, and run `uv sync --frozen --no-dev`. Configure `.env` as described below, then restart with `--env-file .env`. A job already running uses the old version until restart. Older projects without an owner are visible only to the verified owner (or explicit private local mode).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e797babdd7fd060909fa8b5b17727f431c82c93a75b9f142a8c7896dc3a8d711 -->
+
+When upgrading, stop the old server, open the updated checkout, keep your existing `data` folder, and restart. Earlier projects without a Google owner remain accessible to the verified studio owner. The old `CLIPSTUDIO_LOCAL_MODE` variable no longer bypasses Google sign-in.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -42,22 +60,17 @@ For this accounts update, stop the server, replace application files and the dep
 
 <!-- coderabbit-ai-generated-section:v1:42b2404f4092f7de1c4bb98222940a6e59b6e0606b6d72210993bd8245e4d409 -->
 
-## Google accounts and payment activation
+<!-- coderabbit-ai-generated:v1 -->
 
-Google sign-in and your verified owner account work as before. Accounts and entitlements are stored in `data/accounts.sqlite3`; keep this database and `data/session.key` persistent and private. Your first successfully processed video is free for other Google accounts.
+<!-- coderabbit-ai-generated-section:v1:162bb55394afc3f39945797625c2dc24ccb96b91e3e8adaba9beec7ed025ca46 -->
 
-New purchases cost **₹100 for one month** or **₹1,000 for one year**. Each is a one-time payment; customers renew with a new payment. Existing Stripe subscriptions and their webhooks remain available for legacy subscribers. New USD checkouts are disabled.
+## Free access and existing accounts
 
-To activate INR payments:
+Everyone who signs in can create clips without a trial, subscription, or payment. Keep `data/accounts.sqlite3` and `data/session.key` to preserve accounts and access to saved projects when upgrading.
 
-1. Apply for an approved Razorpay merchant account and request dynamic single-use UPI QR access. An ordinary Google Pay QR cannot confirm or enforce expiry for the app. Razorpay UPI QR is for supported Indian UPI apps and does not accept international payments.
-2. Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and a public HTTPS `PUBLIC_URL` privately in `.env`. Keep existing Stripe settings for any existing subscriptions.
-3. Configure a Razorpay webhook at `<PUBLIC_URL>/api/billing/razorpay/webhook` for `qr_code.credited`. Localhost cannot receive provider webhooks; a public HTTPS service or a provider-supported tunnel is needed.
-4. Test with Razorpay test credentials before accepting real payments. Test QR codes cannot be scanned with regular UPI apps. The app checks signed captured events and their exact amount, currency, QR identity and payment time; a scan or browser callback cannot activate access. QR payments are separate from legacy Stripe entitlements. Refunds require manual review and are not automatically reflected in access.
+New checkouts are closed. If the studio previously accepted Stripe subscriptions, cancel any remaining renewals in Stripe before rollout; making Clipstudio free does not cancel them at the provider. Existing customers can still reach the Stripe portal with **Manage existing subscription** if the studio retains its Stripe secret key and public URL. Keep existing webhook signing secrets while reconciling past payments.
 
-The pinned local emulator catalog has no Razorpay QR service. Tests use synthetic provider responses; actual QR scanning, webhook delivery and settlement have not been verified. The merchant account and feature require provider approval.
-
-See [Razorpay QR API](https://razorpay.com/docs/api/qr-codes/create/), [QR webhooks](https://razorpay.com/docs/webhooks/qr-codes/), and [signature verification](https://razorpay.com/docs/webhooks/validate-test/).
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## What it does
 
@@ -91,13 +104,17 @@ See [Razorpay QR API](https://razorpay.com/docs/api/qr-codes/create/), [QR webho
 
 <!-- coderabbit-ai-generated-section:v1:b1ed90a46e4a7a56ae1b0d307e157c0b710777eea510c7de364bdc8ee2d22742 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:76f9d9337b3d9d9c040b17e12b3b627b79379bfe0211c7410784d2a6809176a7 -->
+
 ## Vercel website preview
 
-`vercel.json` deploys only the static website from `app/static`; the FastAPI service is not deployed. The preview displays a notice and disables sign-in and clip creation until a video service is connected. No existing database, processing jobs, Google sign-in, or payment integration are hosted by this static preview. Local VS Code use is unchanged.
+`vercel.json` deploys the static website from `app/static`. Sign-in and clip creation are disabled until a video service is connected.
 
-To make the public site functional, run the application on a suitable server with FFmpeg, durable storage, a working queue, HTTPS, and a public address; connect `/api` and `/auth` to that server with a same-origin reverse proxy. Configure Google OAuth and payment webhooks for the actual HTTPS address. Vercel Functions have upload, duration and filesystem limits, so the current local worker and SQLite design cannot be deployed unchanged as a working public clip service.
+To connect the public site, run FastAPI on a server with FFmpeg, durable storage, and HTTPS. Configure Google OAuth for the public website and connect `/api` and `/auth` using a same-origin reverse proxy. The current SQLite and local worker design requires the separate video server.
 
-Vercel Hobby is for personal, non-commercial use. Verify the provider plan and terms before using the site for paid plans. See [Vercel project configuration](https://vercel.com/docs/project-configuration/vercel-json), [function limits](https://vercel.com/docs/functions/limitations), and [Vercel terms](https://vercel.com/legal/terms).
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -109,13 +126,31 @@ The Vercel site is a static preview until a separately hosted video server is av
 
 A real deployment still needs a suitable provider account, Linux server, DNS hostname pointing at that server, inbound ports 80/443, and Docker with Compose. Oracle Always Free capacity and account eligibility are not guaranteed; use only resources labelled Always Free if avoiding charges. Actual ARM hardware and production TLS have not been verified here.
 
-Once a server and hostname exist, copy `.env.example` to `.env` **only if `.env` does not already exist**. Keep it private. Set `BACKEND_DOMAIN` to the server hostname without `https://`; set `PUBLIC_URL` to the Vercel site URL, and configure your Google client ID and secret privately. Add `<PUBLIC_URL>/auth/callback` to the Google OAuth client's authorized redirect URIs. Keep the app in Google test mode until you are ready to publish, with your own email added as a test user. The Compose configuration forces private local mode off for public servers.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9742a24045b14dcb18ff3da1c47cc73fe0efec6ad5a841b444d34c5f66bd73ff -->
+
+Copy `.env.example` to `.env` if needed, and keep it private. Set `BACKEND_DOMAIN` to the server hostname without `https://` and `PUBLIC_URL` to the public website origin. Configure a Google **Web application** OAuth client with `<PUBLIC_URL>/auth/callback` as an authorized redirect URI. Use an external OAuth audience for public sign-in and publish the app in Google Auth Platform so access is not limited to listed test users.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Run `docker compose up -d --build` on the server. Check `docker compose ps` and `https://<BACKEND_DOMAIN>/api/health`; HTTPS certificates require working DNS and public port access. `CLIPSTUDIO_DATA` and model-cache data use named volumes. Do not delete them while they contain data you need.
 
 Only after the server is reachable, connect Vercel with same-origin rewrites in `vercel.json`: route `/api/:path*` and `/auth/:path*` to `https://<BACKEND_DOMAIN>/api/:path*` and `https://<BACKEND_DOMAIN>/auth/:path*` respectively, then redeploy. Keep the current static-only configuration until the real backend address is known. API and auth responses use private no-store headers for proxy safety. Vercel's external rewrite timeout and provider upload limits can affect large uploads; validate actual limits before release.
 
-The container was tested locally using a synthetic upload and export, not on Oracle. YouTube blocked a test download from this sandbox with a bot check, so public-cloud YouTube links cannot be guaranteed; test from the actual server. Payment activation separately requires an approved Razorpay merchant account, a public webhook and provider testing. Refunds need manual review. Do not expose local mode or put credentials in source control.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:45dc214996bfcdd3c4837127dfcfff3d1bd511e123628817e391c215f2bb2110 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:eba21f142d375bd5975f51cc58b3b47e982af27f301ff1358a13f2be81c5eb43 -->
+
+The container was tested locally using a synthetic upload and export. Production TLS and platform downloads depend on the deployment environment. If YouTube blocks a clip source, upload a local copy. Keep credentials out of source control.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Start in VS Code
 
@@ -173,59 +208,96 @@ git clone https://github.com/xamocr3466-del/clips.ai.git
 cd clips.ai
 ```
 
-### 3. Install dependencies and start
-
-Run in the VS Code terminal:
-
-```sh
-uv sync --frozen --no-dev
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:f700e7447097c5accadd250b26336a5eece7d1bb7f87c05463553a50fc884aea -->
+<!-- coderabbit-ai-generated-section:v1:1b8c82ba705ee4c790c0c2c43b36e32591a5a24014505f52cf41253f1e000d43 -->
 
-uv run --no-dev uvicorn app.main:app --env-file .env --host 127.0.0.1 --port 8000
+### 3. Configure Google sign-in and start
+
+1. In the updated folder, copy `.env.example` to `.env` if you do not already have one. Use `Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` on macOS/Linux.
+2. In [Google Cloud OAuth clients](https://console.cloud.google.com/auth/clients), create a **Web application** client. For this local setup, add `http://127.0.0.1:8000/auth/callback` to its authorized redirect URIs. If using a test audience, add your Google email as a test user.
+3. In `.env`, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from that client, and keep `PUBLIC_URL=http://127.0.0.1:8000`. Do not commit `.env`.
+4. In **Terminal → New Terminal** in VS Code, run:
+
+   ```sh
+   uv sync --frozen --no-dev
+   uv run --no-sync uvicorn app.main:app --env-file .env --host 127.0.0.1 --port 8000
+   ```
+
+5. Open **http://127.0.0.1:8000** and sign in with Google. Your first sign-in creates your free account. Use the same browser address as `PUBLIC_URL`, and leave the terminal running. Press Ctrl+C to stop the server.
 
 <!-- /coderabbit-ai-generated:v1 -->
-```
-
-Open **http://127.0.0.1:8000** in your browser. Leave the terminal running. Press **Ctrl+C** to stop it. Next time, only run the second command.
-
-If VS Code asks for a Python interpreter, select `.venv` (on Windows: `.venv\Scripts\python.exe`; on macOS/Linux: `.venv/bin/python`). No extensions are required; Microsoft's Python extension is optional.
 
 ### 4. Make your first clips
 
-1. Paste a public YouTube video link, or choose **Upload a video** and select your video.
-2. Choose clip length, number of clips, framing, and captions. Start with **15 seconds, 1 clip** to test your machine.
-3. Click **Generate clips**. <!-- coderabbit-ai-generated:v1 -->
+1. Paste a public YouTube link or upload a video.
+2. Under **Direct your Shorts**, describe the highlights and how to edit them. You can also leave the field blank and use the settings.
+3. Click **Generate clips**. The first spoken video downloads the selected free Whisper model. Later uploads can be transcribed offline after the model is cached.
+4. Preview the exports in **My clips**, check captions and framing, then download the MP4 and upload it to YouTube yourself.
 
-<!-- coderabbit-ai-generated-section:v1:7ada48db736ea101335343311039138a36b66e49712e5caa7f67d05bffc0b4ef -->
+### Write an editing brief
 
-The first spoken video downloads the selected free model (tiny for Fast mode, base for Balanced).
+- “Make two 20-second clips about camera settings with captions and center crop.”
+- “Use 0:10 to 0:35, keep the whole picture, and turn off captions.”
+- “Make three 30-second clips with strong openings. Avoid sponsor messages.”
 
-<!-- /coderabbit-ai-generated:v1 --> This requires internet; later local uploads can be processed offline after the model is cached.
-4. Wait for processing. On a CPU, long videos can take several minutes or longer. Keep the app and terminal open.
-5. Preview your clips under **My clips**, check the captions and framing, then click **Download MP4**.
-6. Upload the downloaded file to YouTube through YouTube Studio or the YouTube app yourself.
+The built-in editor recognizes common English instructions. It uses transcript words to find a topic or filter out a spoken phrase, and it can favor openings with hook words. Use words spoken in the video, and quote phrases containing punctuation. If nothing matches a topic or exclusion, the job will explain how to revise the brief. It does not identify visual scenes from a description or create new audio or effects.
+
+Explicit settings in a brief override the matching controls. You can ask for up to five clips of 15–60 seconds, fit or center crop, 720p or 1080p, and captions on or off. Giving a start and end timestamp makes one exact cut of up to 60 seconds, even without speech. The range must fit inside the analyzed part of the video.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:07c9ee034e05a83f9928b3195e3b07e7237061de6ff9a4e0479c7c55329d55d4 -->
+
+## Download Shorts, Reels, and Spotlight videos
+
+1. Sign in with Google and select **Download Shorts** in the sidebar.
+2. Paste a direct public video link, such as `youtube.com/shorts/VIDEO_ID`, `instagram.com/reel/REEL_ID/`, or `snapchat.com/spotlight/VIDEO_ID`. Single YouTube watch and share links are also accepted if the video fits the limits.
+3. Choose **Prepare download** and then **Download MP4** when the file is ready. Select the delete button when you no longer need the server copy.
+
+The downloader accepts one video at a time, up to 180 seconds and 100 MiB (or a lower server limit). The download stays private to the signed-in account and is separate from the clip library. Platforms can block access to some public links. Private posts, links that require platform sign-in, and profile or playlist links are not supported. Save only videos you have permission to download.
 
 ## What “free” and “working” mean
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:8729f8d2fbf7e5e9903d8dde78478e45a2d1b0132f65b4ce56fa1b19107dbb44 -->
 
-Processing uses your server CPU/GPU, memory, disk space, electricity and internet. There is no included free hosting. Google accounts require OAuth configuration; paid subscriptions require an activated merchant account and incur provider fees. This implementation uses one Uvicorn worker and a local SQLite database; use HTTPS, persistent private storage and a reverse proxy for public deployment. The development Preview runs in its sandbox.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a8c013a13884b37b223bc71dd3a7132613d4876f30b8d899f78b684909c389b9 -->
+
+Processing uses your server CPU/GPU, memory, disk space, electricity, and internet. Clipstudio has no usage fee or bundled hosting. Google accounts require OAuth configuration. For a public deployment, use HTTPS, persistent private storage, a reverse proxy, and one Uvicorn worker.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
 No tool can guarantee perfect highlights, accurate captions, or access to every YouTube video. Private, age-restricted, DRM-protected, region-restricted, live, or blocked videos may not download. YouTube can reject a cloud IP or require sign-in. **Upload a local copy when a link fails.** Only reuse videos you own or have permission to use.
 
-The app is best for spoken content, such as podcasts, interviews, and tutorials. It does not perform face tracking, semantic LLM editing, manual timeline editing, or automatic YouTube publishing. Center crop can cut off subjects; fit framing preserves the picture. Silent videos return a single opening excerpt without captions. Shorts can be shorter than your selected maximum, and fewer than the requested number may be available when the source has too few suitable nonoverlapping moments.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:709c56d6374ff91938d03da82105422790e5047674e55270609e159cb48179a9 -->
+
+The app works best for spoken content such as podcasts, interviews, and tutorials. Center crop can cut off subjects; fit framing preserves the whole picture. Without a topic or a time range, silent videos get one opening excerpt. Ranked highlights can be shorter than the requested maximum, and the app may find fewer than the requested number of matching nonoverlapping moments.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:6e6201606295d74eabcd35ce33384b6a2f53fd835ff3fbb3f0e79121a6a1447b -->
 
-There is **no fixed application size or duration cap by default**, for the free video as well as paid access. Available server disk space, hosting request limits and processing time still apply. Raw uploads stream directly to disk and reserve 256 MB free space. Set `CLIPSTUDIO_MAX_BYTES` or `CLIPSTUDIO_MAX_DURATION` (seconds) to a positive value to impose an operator limit. There are up to 5 clips per job and 3 queued/active jobs globally. One job runs at a time; use one Uvicorn worker. Resource needs increase with video length and size.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2ec8d56507e062ddaf2cb23c6787859f91394691d90a55a7e1f0b1366bacdfa2 -->
+
+There is no fixed application size or duration cap by default. Available disk space, hosting limits, and processing time still apply. Streaming uploads reserve 256 MB of free disk space. Set `CLIPSTUDIO_MAX_BYTES` or `CLIPSTUDIO_MAX_DURATION` (seconds) to a positive value to impose an operator limit. The studio accepts up to three active or queued jobs globally and runs one at a time.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

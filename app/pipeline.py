@@ -12,6 +12,8 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from app.directing import Direction, terms
+
 MAX_DURATION = int(os.getenv("CLIPSTUDIO_MAX_DURATION", "0"))
 MAX_BYTES = int(os.getenv("CLIPSTUDIO_MAX_BYTES", "0"))
 
@@ -50,7 +52,7 @@ def run(command: list[str], timeout: int = 1200) -> str:
     return result.stdout
 
 
-def probe(source: Path) -> dict:
+def probe(source: Path, *, min_duration: int = 3) -> dict:
     info = json.loads(
         run(
             [
@@ -72,7 +74,9 @@ def probe(source: Path) -> dict:
     )
     streams = info.get("streams", [])
     duration = float(info.get("format", {}).get("duration", 0))
-    if not math.isfinite(duration) or (duration < 3 or (MAX_DURATION and duration > MAX_DURATION)):
+    if not math.isfinite(duration) or not duration or duration < min_duration or (
+        MAX_DURATION and duration > MAX_DURATION
+    ):
         raise ValueError("Use a video at least 3 seconds long and within the configured duration limit.")
     if not any(s["codec_type"] == "video" for s in streams):
         raise ValueError("This file has no video track. Upload an MP4, MOV, MKV, or WebM video.")
@@ -178,12 +182,59 @@ def transcribe(source: Path, folder: Path, progress, speed="balanced", scan_seco
     return result
 
 
-def choose_clips(segments: list[dict], duration: float, length: int, count: int) -> list[dict]:
-    """Rank sentence windows using speech density, distinctive words and hook language.
+def _excerpt(segments: list[dict], start: float, end: float) -> tuple[str, list[dict]]:
+    words = [w for s in segments for w in s["words"] if w["start"] >= start and w["end"] <= end]
+    text = " ".join(w["word"] for w in words) if words else " ".join(
+        s["text"] for s in segments if s["start"] >= start and s["end"] <= end
+    )
+    return text, words
 
-    Scores are internal ordering signals, never predictions of views or virality.
-    """
+
+def choose_clips(
+    segments: list[dict], duration: float, length: int, count: int, direction: Direction | None = None
+) -> list[dict]:
+    """Rank sentence windows with optional editing preferences."""
+    direction = direction or Direction()
+    focus = set(terms(direction.focus))
+    avoid = " ".join(terms(direction.avoid))
+
+    def relevance(text):
+        if not focus and not avoid:
+            return 0.0
+        tokens = terms(text)
+        if avoid and (not tokens or f" {avoid} " in f" {' '.join(tokens)} "):
+            return None
+        matches = focus.intersection(tokens)
+        if focus and not matches:
+            return None
+        return len(matches) / len(focus) if focus else 0.0
+
+    def no_match():
+        return ValueError(
+            "No clip matched your topic or exclusion. Try words spoken in the video or change the range."
+        )
+
+    if direction.window:
+        start, end = direction.window
+        if end > duration:
+            raise ValueError("The requested time range extends past the video or analysis limit.")
+        text, words = _excerpt(segments, start, end)
+        if relevance(text) is None:
+            raise no_match()
+        return [
+            {
+                "start": start,
+                "end": end,
+                "text": text,
+                "words": words,
+                "title": "Requested moment",
+                "reason": "Your requested time range",
+            }
+        ]
+
     if not segments:
+        if focus or avoid:
+            raise ValueError("No speech was detected to match your topic or exclusion. Try an exact time range.")
         return [
             {
                 "start": 0,
@@ -211,8 +262,10 @@ def choose_clips(segments: list[dict], duration: float, length: int, count: int)
         end = min(end_limit, end, duration)
         if end - start < min(8, duration * 0.5):
             continue
-        words = [w for s in included for w in s["words"] if w["start"] >= start and w["end"] <= end]
-        text = " ".join(w["word"] for w in words) if words else " ".join(s["text"] for s in complete)
+        text, words = _excerpt(included, start, end)
+        match_score = relevance(text)
+        if match_score is None:
+            continue
         tokens = re.findall(r"\w+", text.lower())
         if not tokens:
             continue
@@ -234,17 +287,26 @@ def choose_clips(segments: list[dict], duration: float, length: int, count: int)
                 "text": text,
                 "words": words,
                 "title": " ".join(text.split()[:9]).rstrip(".,!?:") or "A moment worth sharing",
-                "reason": "Hook language · clear speech" if hook else "Distinctive topic · clear speech",
+                "reason": (
+                    "Matches your topic" if focus
+                    else "Hook language · clear speech" if hook else "Distinctive topic · clear speech"
+                ),
+                "relevance": match_score,
+                "preferred_hook": direction.hook and hook,
                 "score": score,
             }
         )
     selected = []
-    for candidate in sorted(candidates, key=lambda c: c["score"], reverse=True):
+    for candidate in sorted(
+        candidates, key=lambda c: (c["relevance"], c["preferred_hook"], c["score"]), reverse=True
+    ):
         if all(min(candidate["end"], s["end"]) - max(candidate["start"], s["start"]) <= 0 for s in selected):
             selected.append(candidate)
             if len(selected) == count:
                 break
     if not selected:
+        if focus or avoid:
+            raise no_match()
         return [
             {
                 "start": 0,

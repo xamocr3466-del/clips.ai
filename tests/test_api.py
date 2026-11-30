@@ -1,19 +1,28 @@
+import base64
 import json
 import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from itsdangerous import TimestampSigner
 
-from app import main
+from app import accounts, main
+
+TEST_USER = {"id": "api-user"}
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    monkeypatch.setenv("CLIPSTUDIO_LOCAL_MODE", "1")
     monkeypatch.setattr(main, "DATA", tmp_path)
     monkeypatch.setattr(main, "JOBS", {})
     with TestClient(main.app) as client:
+        accounts.register_google({"sub": TEST_USER["id"], "email": "tester@example.com", "email_verified": True})
+        token = accounts.new_session(TEST_USER["id"])
+        session = TimestampSigner(main.secret_file.read_text().strip()).sign(
+            base64.b64encode(json.dumps({"token": token}).encode())
+        )
+        client.cookies.set("session", session.decode())
         yield client
 
 
@@ -38,7 +47,7 @@ def test_upload_limit_and_cleanup(client, monkeypatch):
 
 
 def test_queue_and_export_access_are_guarded(client):
-    jobs = [main.new_job("test", main.Options()) for _ in range(3)]
+    jobs = [main.new_job("test", main.Options(), TEST_USER) for _ in range(3)]
     assert client.post("/api/jobs", json={"url": "https://youtu.be/dQw4w9WgXcQ"}).status_code == 429
     assert client.delete(f"/api/jobs/{jobs[0]['id']}").status_code == 409
     assert client.get(f"/api/jobs/{jobs[0]['id']}/files/job.json").status_code == 404
@@ -46,17 +55,18 @@ def test_queue_and_export_access_are_guarded(client):
 
 
 def test_restart_marks_interrupted_jobs_failed(client):
-    job = main.new_job("test", main.Options())
+    job = main.new_job("test", main.Options(), TEST_USER)
     main.JOBS.clear()
     # A second startup reads the atomic manifest left by the first process.
     with TestClient(main.app) as restarted:
+        restarted.cookies.update(client.cookies)
         restored = restarted.get(f"/api/jobs/{job['id']}").json()
         assert restored["status"] == "failed"
         assert "restarted" in restored["message"]
 
 
 def test_save_retries_transient_access_denials(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
     manifest = main.DATA / job["id"] / "job.json"
     old = json.loads(manifest.read_text(encoding="utf-8"))
     replace = Path.replace
@@ -77,7 +87,7 @@ def test_save_retries_transient_access_denials(client, monkeypatch):
 
 
 def test_save_retries_when_temporary_file_cannot_be_opened(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
     write_text = Path.write_text
     attempts = []
 
@@ -96,7 +106,7 @@ def test_save_retries_when_temporary_file_cannot_be_opened(client, monkeypatch):
 
 
 def test_save_propagates_persistent_access_denial_without_corrupting_manifest(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
     manifest = main.DATA / job["id"] / "job.json"
     original = manifest.read_bytes()
     attempts = []
@@ -114,7 +124,7 @@ def test_save_propagates_persistent_access_denial_without_corrupting_manifest(cl
 
 
 def test_wrapped_permission_error_reports_file_access_problem(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
 
     def blocked_download(*args, **kwargs):
         try:
@@ -131,7 +141,7 @@ def test_wrapped_permission_error_reports_file_access_problem(client, monkeypatc
 
 
 def test_download_continues_after_manifest_temporarily_locked(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
     replace = Path.replace
     attempts = []
     downloading = False
@@ -169,7 +179,7 @@ def test_download_continues_after_manifest_temporarily_locked(client, monkeypatc
 
 
 def test_duplicate_download_progress_is_not_rewritten(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
     actual_save = main.save
     saves = []
 
@@ -203,7 +213,7 @@ def test_speed_options_reject_invalid_settings(client):
 
 
 def test_source_metadata_and_transcript_are_persisted(client, monkeypatch):
-    job = main.new_job("Video", main.Options(speed="fast", analysis_minutes=5, resolution=720))
+    job = main.new_job("Video", main.Options(speed="fast", analysis_minutes=5, resolution=720), TEST_USER)
     folder = main.DATA / job["id"]
 
     def download(url, folder, progress, metadata):
@@ -234,7 +244,7 @@ def test_source_metadata_and_transcript_are_persisted(client, monkeypatch):
 
 
 def test_job_completes_when_word_timestamps_differ_from_transcript(client, monkeypatch):
-    job = main.new_job("Video", main.Options())
+    job = main.new_job("Video", main.Options(), TEST_USER)
     source = main.DATA / job["id"] / "upload.mp4"
     source.write_bytes(b"synthetic")
     transcript = [
@@ -261,3 +271,27 @@ def test_job_completes_when_word_timestamps_differ_from_transcript(client, monke
     assert client.get(f"/api/jobs/{job['id']}").json()["status"] == "completed"
     assert rendered[0]["text"] == "hello every"
     assert rendered[0]["words"] == transcript[0]["words"]
+
+
+@pytest.mark.parametrize("source", ["link", "multipart", "stream"])
+def test_editing_prompt_reaches_job_options_on_every_source(client, monkeypatch, source):
+    from urllib.parse import quote
+
+    monkeypatch.setattr(main.EXECUTOR, "submit", lambda *a, **k: None)
+
+    def submit(prompt):
+        if source == "link":
+            return client.post("/api/jobs", json={"url": "https://youtu.be/dQw4w9WgXcQ", "prompt": prompt})
+        if source == "multipart":
+            return client.post("/api/uploads", data={"prompt": prompt}, files={"file": ("clip.mp4", b"data")})
+        return client.put("/api/uploads/stream", headers={"X-Edit-Prompt": quote(prompt)}, content=b"data")
+
+    assert submit("x" * 501).status_code == 422
+    assert submit("Add a new soundtrack").status_code == 422
+    assert client.get("/api/jobs").json() == []
+
+    result = submit("Make two 20-second clips about café tips with no captions.")
+    assert result.status_code == 202
+    job = client.get("/api/jobs/" + result.json()["id"]).json()
+    assert (job["options"]["count"], job["options"]["length"], job["options"]["captions"]) == (2, 20, False)
+    assert job["direction"]["focus"] == "café tips"

@@ -11,6 +11,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -22,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import accounts, billing, pipeline, qr_billing
+from app import accounts, billing, directing, pipeline, qr_billing, shorts
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("CLIPSTUDIO_DATA", ROOT.parent / "data")).resolve()
@@ -41,7 +42,6 @@ async def lifespan(app):
         try:
             job = json.loads(path.read_text())
             if job["status"] in {"queued", "processing", "uploading"}:
-                accounts.finish(job["id"], False)
                 job.update(status="failed", message="The app restarted during processing. Please try again.")
                 path.write_text(json.dumps(job))
             JOBS[job["id"]] = job
@@ -54,7 +54,7 @@ async def lifespan(app):
 app = FastAPI(title="Clipstudio", lifespan=lifespan)
 
 
-class Options(BaseModel):
+class ClipSettings(BaseModel):
     length: int = Field(default=30, ge=15, le=60)
     count: int = Field(default=3, ge=1, le=5)
     framing: str = "fit"
@@ -76,6 +76,10 @@ class Options(BaseModel):
         if value not in {"fit", "crop"}:
             raise ValueError("Choose fit or crop framing.")
         return value
+
+
+class Options(ClipSettings):
+    prompt: str = Field(default="", max_length=directing.MAX_PROMPT)
 
 
 class LinkRequest(Options):
@@ -121,11 +125,17 @@ def caused_by_permission_error(error: BaseException) -> bool:
     return False
 
 
-def new_job(title: str, options: Options, user=None) -> dict:
-    if user is None:
-        if not accounts.local_mode():
-            raise HTTPException(401, "Sign in with Google to create clips.")
-        user = {"id": "local", "unlimited": True}
+def new_job(title: str, options: Options, user: dict) -> dict:
+    try:
+        overrides, direction = directing.interpret(options.prompt)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    return queue_job(
+        title, user, options=options.model_dump() | overrides, direction=asdict(direction), clips=[],
+    )
+
+
+def queue_job(title: str, user: dict, **fields) -> dict:
     if not all(pipeline.requirements()[k] for k in ("ffmpeg", "ffprobe")):
         raise HTTPException(503, "Install FFmpeg and restart the app. See the VS Code setup guide.")
     with LOCK:
@@ -133,11 +143,6 @@ def new_job(title: str, options: Options, user=None) -> dict:
             raise HTTPException(429, "Your queue is full. Wait for a video to finish, then try again.")
         job_id = uuid.uuid4().hex
         (DATA / job_id).mkdir()
-        try:
-            accounts.reserve(user, job_id)
-        except Exception:
-            (DATA / job_id).rmdir()
-            raise
         job = {
             "id": job_id,
             "title": title,
@@ -146,8 +151,7 @@ def new_job(title: str, options: Options, user=None) -> dict:
             "progress": 0,
             "message": "Waiting in queue…",
             "created": datetime.now(UTC).isoformat(),
-            "options": options.model_dump(),
-            "clips": [],
+            **fields,
         }
         JOBS[job_id] = job
         save(job_id)
@@ -177,13 +181,18 @@ def process(job_id: str, url: str | None = None, source: Path | None = None):
         scan_seconds = options.get("analysis_minutes", 0) * 60
         analyzed_duration = min(media["duration"], scan_seconds or media["duration"])
         save(job_id, source_duration=media["duration"], analyzed_duration=analyzed_duration)
+        direction = directing.Direction(**JOBS[job_id].get("direction", {}))
+        if direction.window and direction.window[1] > analyzed_duration:
+            raise ValueError("The requested time range extends past the video or analysis limit.")
         segments = (
             pipeline.transcribe(source, folder, progress, options.get("speed", "balanced"), scan_seconds)
             if media["audio"]
             else []
         )
         (folder / "transcript.json").write_text(json.dumps(segments), encoding="utf-8")
-        clips = pipeline.choose_clips(segments, analyzed_duration, options["length"], options["count"])
+        if options.get("prompt", "").strip():
+            progress(57, "Applying your editing instructions…")
+        clips = pipeline.choose_clips(segments, analyzed_duration, options["length"], options["count"], direction)
         (folder / "transcript.txt").write_text("\n".join(s["text"] for s in segments), encoding="utf-8")
         rendered = []
         for i, clip in enumerate(clips, 1):
@@ -200,7 +209,6 @@ def process(job_id: str, url: str | None = None, source: Path | None = None):
                     options.get("resolution", 1080),
                 )
             )
-        accounts.finish(job_id, True)
         save(
             job_id,
             status="completed",
@@ -229,7 +237,6 @@ def process(job_id: str, url: str | None = None, source: Path | None = None):
             message = "Couldn't load the speech model or media. Check your internet connection and free disk space, then retry."
         else:
             message = "Video processing failed. Check the terminal for details, confirm FFmpeg is installed, and try an MP4 file."
-        accounts.finish(job_id, False)
         save(job_id, status="failed", message=message)
     finally:
         # Keep only exports and transcript; remove large source and partial downloads.
@@ -251,14 +258,60 @@ def health():
     }
 
 
-@app.get("/api/jobs")
-def list_jobs(request: Request):
+def list_owned_jobs(request: Request, kind: str):
     with LOCK:
         return sorted(
-            (j for j in JOBS.values() if owns(request.state.user, j)),
+            (j for j in JOBS.values() if j.get("kind", "clip") == kind and owns(request.state.user, j)),
             key=lambda j: j["created"],
             reverse=True,
         )
+
+
+@app.get("/api/jobs")
+def list_jobs(request: Request):
+    return list_owned_jobs(request, "clip")
+
+
+@app.get("/api/downloads")
+def list_downloads(request: Request):
+    return list_owned_jobs(request, "download")
+
+
+class DownloadRequest(BaseModel):
+    url: str = Field(max_length=2048)
+
+
+@app.post("/api/downloads", status_code=202)
+def create_download(payload: DownloadRequest, request: Request):
+    try:
+        url, extractor = shorts.short_url(payload.url)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    job = queue_job(shorts.PLATFORMS[extractor], request.state.user, kind="download", platform=extractor)
+    EXECUTOR.submit(process_download, job["id"], url)
+    return job
+
+
+def process_download(job_id: str, url: str):
+    folder = DATA / job_id
+
+    def progress(value, message):
+        with LOCK:
+            if value > JOBS[job_id]["progress"]:
+                save(job_id, progress=value, message=message)
+
+    try:
+        save(job_id, status="processing", progress=5, message="Opening the public video…")
+        title = shorts.fetch(url, folder, progress)
+        save(job_id, title=title, status="completed", progress=100, message="Your MP4 is ready.")
+    except Exception as error:
+        (folder / shorts.FILENAME).unlink(missing_ok=True)
+        if isinstance(error, ValueError):
+            message = str(error)
+        else:
+            logger.exception("Could not prepare download %s", job_id)
+            message = "Could not save this video. Try again or try a different public link."
+        save(job_id, status="failed", message=message)
 
 
 def get_job(job_id: str):
@@ -270,8 +323,12 @@ def get_job(job_id: str):
 
 @app.get("/api/jobs/{job_id}")
 def read_job(job_id: str, request: Request):
+    return read_owned_job(job_id, request, "clip")
+
+
+def read_owned_job(job_id: str, request: Request, kind: str):
     job = get_job(job_id)
-    if not owns(request.state.user, job):
+    if job.get("kind", "clip") != kind or not owns(request.state.user, job):
         raise HTTPException(404, "Video not found.")
     return job
 
@@ -296,6 +353,7 @@ async def create_upload(
     speed: str = Form("balanced"),
     analysis_minutes: int = Form(0),
     resolution: int = Form(1080),
+    prompt: str = Form("", max_length=directing.MAX_PROMPT),
 ):
     try:
         options = Options(
@@ -306,6 +364,7 @@ async def create_upload(
             speed=speed,
             analysis_minutes=analysis_minutes,
             resolution=resolution,
+            prompt=prompt,
         )
     except ValueError:
         raise HTTPException(422, "Invalid clip settings.") from None
@@ -328,7 +387,6 @@ async def create_upload(
             raise HTTPException(422, "This file is empty. Choose a video file.")
     except BaseException:
         source.unlink(missing_ok=True)
-        accounts.finish(job["id"], False)
         save(job["id"], status="failed", message="Upload did not finish. Please try again.")
         raise
     finally:
@@ -340,8 +398,26 @@ async def create_upload(
 
 @app.delete("/api/jobs/{job_id}", status_code=204)
 def delete_job(job_id: str, request: Request):
+    delete_owned_job(job_id, request, "clip")
+
+
+@app.delete("/api/downloads/{job_id}", status_code=204)
+def delete_download(job_id: str, request: Request):
+    delete_owned_job(job_id, request, "download")
+
+
+@app.get("/api/downloads/{job_id}/file")
+def download_file(job_id: str, request: Request):
+    job = read_owned_job(job_id, request, "download")
+    path = DATA / job_id / shorts.FILENAME
+    if job["status"] != "completed" or not path.is_file():
+        raise HTTPException(404, "Download is not ready.")
+    return FileResponse(path, filename=shorts.FILENAME, media_type="video/mp4")
+
+
+def delete_owned_job(job_id: str, request: Request, kind: str):
     with LOCK:
-        job = read_job(job_id, request)
+        job = read_owned_job(job_id, request, kind)
         if job["status"] in {"queued", "processing", "uploading"}:
             raise HTTPException(409, "Wait until processing finishes before deleting this video.")
         shutil.rmtree(DATA / job_id)
@@ -369,7 +445,7 @@ def media_file(job_id: str, filename: str, request: Request, download: bool = Fa
 
 def owns(user, job):
     return job.get("owner_id") == user["id"] or (
-        not job.get("owner_id") and (user.get("owner") or user.get("local"))
+        job.get("owner_id") in {None, "", "local"} and user.get("owner")
     )
 
 
@@ -396,20 +472,6 @@ async def require_account(request: Request, call_next):
         if not user:
             return JSONResponse({"detail": "Sign in with Google to continue."}, status_code=401)
         request.state.user = user
-        if (
-            request.method in {"POST", "PUT"}
-            and request.url.path
-            in {
-                "/api/jobs",
-                "/api/uploads",
-                "/api/uploads/stream",
-            }
-            and not user["unlimited"]
-            and not accounts.summary(user)["trial_available"]
-        ):
-            return JSONResponse(
-                {"detail": "Your free video has been used. Choose a plan to continue."}, status_code=402
-            )
     return await call_next(request)
 
 
@@ -427,14 +489,8 @@ async def prevent_private_caching(request: Request, call_next):
 def config():
     return {
         "google_ready": accounts.google_ready(),
-        "local_mode": accounts.local_mode(),
-        "payments_ready": qr_billing.ready(),
         "max_bytes": pipeline.MAX_BYTES,
         "max_duration": pipeline.MAX_DURATION,
-        "plans": [
-            {"id": "monthly", "price": 100, "currency": "INR", "period": "month"},
-            {"id": "yearly", "price": 1000, "currency": "INR", "period": "year"},
-        ],
     }
 
 
@@ -484,18 +540,10 @@ def logout(request: Request):
     return {"ok": True}
 
 
-class CheckoutRequest(BaseModel):
-    plan: str
-
-
 @app.post("/api/billing/checkout")
-async def checkout(payload: CheckoutRequest, request: Request):
-    raise HTTPException(410, "This checkout is no longer available. Choose an INR plan.")
-
-
 @app.post("/api/billing/qr")
-async def create_qr(payload: CheckoutRequest, request: Request):
-    return await qr_billing.create(request.state.user, payload.plan)
+def retired_checkout():
+    raise HTTPException(410, "Clipstudio is free. New purchases are closed.")
 
 
 @app.get("/api/billing/qr/{attempt_id}")
@@ -516,8 +564,10 @@ async def qr_event(request: Request):
 @app.post("/api/billing/portal")
 async def billing_portal(request: Request):
     user = request.state.user
-    if not billing.ready() or not user.get("customer"):
+    if not user.get("customer"):
         raise HTTPException(400, "No subscription to manage.")
+    if not (os.getenv("STRIPE_SECRET_KEY") and os.getenv("PUBLIC_URL")):
+        raise HTTPException(503, "Subscription management is unavailable. Contact the studio owner.")
     result = await billing.stripe(
         "POST",
         "/billing_portal/sessions",
@@ -538,8 +588,15 @@ async def payment_event(request: Request):
 
 
 @app.put("/api/uploads/stream", status_code=202)
-async def stream_upload(request: Request, options: Annotated[Options, Query()]):
+async def stream_upload(request: Request, settings: Annotated[ClipSettings, Query()]):
     from urllib.parse import unquote
+
+    # Keep the prompt out of the upload URL and access logs.
+    try:
+        prompt = unquote(request.headers.get("x-edit-prompt", ""), errors="strict")
+        options = Options(**settings.model_dump(), prompt=prompt)
+    except ValueError:
+        raise HTTPException(422, f"Enter editing instructions up to {directing.MAX_PROMPT} characters.") from None
 
     title = unquote(request.headers.get("x-file-name", "video.mp4"))[:200]
     suffix = Path(title).suffix.lower()
@@ -562,7 +619,6 @@ async def stream_upload(request: Request, options: Annotated[Options, Query()]):
             raise HTTPException(422, "Choose a video that is not empty.")
     except BaseException:
         source.unlink(missing_ok=True)
-        accounts.finish(job["id"], False)
         save(job["id"], status="failed", message="Upload did not finish. Please retry.")
         raise
     save(job["id"], status="queued", message="Waiting in queue…")
