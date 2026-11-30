@@ -1,4 +1,4 @@
-"""Google identity, opaque sessions, and durable per-account entitlements."""
+"""Google identity, opaque sessions, and legacy billing records."""
 
 import hashlib
 import os
@@ -23,7 +23,6 @@ def configure(folder):
           id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL,
           paid_until INTEGER NOT NULL DEFAULT 0, customer TEXT, subscription TEXT);
         CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, uid TEXT NOT NULL, expires INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS usage (job TEXT PRIMARY KEY, uid TEXT NOT NULL, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY);
         """)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
@@ -43,10 +42,6 @@ def database():
         raise
     finally:
         db.close()
-
-
-def local_mode():
-    return os.getenv("CLIPSTUDIO_LOCAL_MODE") == "1"
 
 
 def google_ready():
@@ -78,15 +73,6 @@ def new_session(uid):
 
 
 def current(request: Request):
-    if local_mode():
-        return {
-            "id": "local",
-            "email": "",
-            "name": "Local studio",
-            "owner": False,
-            "unlimited": True,
-            "local": True,
-        }
     token = request.session.get("token", "")
     if not token:
         return None
@@ -99,37 +85,13 @@ def current(request: Request):
         return None
     result = dict(row)
     result["owner"] = result["email"] == OWNER_EMAIL
-    result["unlimited"] = result["owner"] or max(result["paid_until"], result["qr_paid_until"]) > time.time()
     return result
-
-
-def reserve(user, job):
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        used = db.execute(
-            "SELECT count(*) FROM usage WHERE uid=? AND state IN ('reserved','completed')", (user["id"],)
-        ).fetchone()[0]
-        if not user["unlimited"] and used:
-            raise HTTPException(
-                402, "Your free video has been used. Choose a monthly or yearly plan to continue."
-            )
-        db.execute("INSERT INTO usage VALUES(?,?,'reserved')", (job, user["id"]))
-
-
-def finish(job, success):
-    with database() as db:
-        db.execute("UPDATE usage SET state=? WHERE job=?", ("completed" if success else "failed", job))
 
 
 def summary(user):
     if not user:
         return None
-    with database() as db:
-        used = db.execute(
-            "SELECT count(*) FROM usage WHERE uid=? AND state IN ('reserved','completed')", (user["id"],)
-        ).fetchone()[0]
-    return {k: user.get(k) for k in ("id", "email", "name", "owner", "unlimited", "local")} | {
-        "paid_until": max(user.get("paid_until") or 0, user.get("qr_paid_until") or 0),
-        "trial_available": not bool(used),
+    return {k: user.get(k) for k in ("id", "email", "name", "owner")} | {
+        "unlimited": True,
         "has_subscription": bool(user.get("subscription")),
     }

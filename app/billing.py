@@ -1,4 +1,4 @@
-"""Optional Stripe hosted subscriptions. No entitlement is granted by the browser."""
+"""Stripe reconciliation and management for existing subscriptions."""
 
 import hashlib
 import hmac
@@ -10,24 +10,6 @@ import httpx
 from fastapi import HTTPException
 
 from app import accounts
-
-PLANS = {
-    "monthly": (500, "month", "STRIPE_MONTHLY_PRICE_ID"),
-    "yearly": (6000, "year", "STRIPE_YEARLY_PRICE_ID"),
-}
-
-
-def ready():
-    return all(
-        os.getenv(k)
-        for k in (
-            "STRIPE_SECRET_KEY",
-            "STRIPE_WEBHOOK_SECRET",
-            "STRIPE_MONTHLY_PRICE_ID",
-            "STRIPE_YEARLY_PRICE_ID",
-            "PUBLIC_URL",
-        )
-    )
 
 
 async def stripe(method, path, data=None):
@@ -45,41 +27,6 @@ async def stripe(method, path, data=None):
     if response.status_code >= 400:
         raise HTTPException(502, "Payment provider unavailable. Please try again later.")
     return response.json()
-
-
-async def checkout(user, plan):
-    if plan not in PLANS:
-        raise HTTPException(422, "Choose monthly or yearly.")
-    if not ready():
-        raise HTTPException(503, "Payments are not activated yet. Please contact the studio owner.")
-    if user.get("local") or user.get("unlimited"):
-        raise HTTPException(400, "This account does not need a subscription.")
-    amount, interval, key = PLANS[plan]
-    price = await stripe("GET", "/prices/" + os.environ[key])
-    if (
-        price.get("unit_amount") != amount
-        or price.get("currency") != "usd"
-        or price.get("recurring", {}).get("interval") != interval
-        or price.get("recurring", {}).get("interval_count", 1) != 1
-        or not price.get("active")
-    ):
-        raise HTTPException(503, "The plan is not configured correctly. Contact the studio owner.")
-    base = os.environ["PUBLIC_URL"].rstrip("/")
-    result = await stripe(
-        "POST",
-        "/checkout/sessions",
-        {
-            "mode": "subscription",
-            "line_items[0][price]": os.environ[key],
-            "line_items[0][quantity]": "1",
-            "customer_email": user["email"],
-            "client_reference_id": user["id"],
-            "subscription_data[metadata][uid]": user["id"],
-            "success_url": base + "/?payment=received",
-            "cancel_url": base + "/?payment=cancelled",
-        },
-    )
-    return {"url": result["url"]}
 
 
 def verify(payload, signature):

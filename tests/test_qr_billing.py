@@ -36,15 +36,20 @@ def login(client, uid):
     client.cookies.set("session", signed)
 
 
-def mock_provider(monkeypatch):
-    requests = []
+def prior_payment(plan="monthly", qr_id="qr_Test123"):
+    amount, _ = qr_billing.PLANS[plan]
+    attempt = {"id": "a" * 32, "amount": amount, "expires": int(time.time()) + 300}
+    with accounts.database() as db:
+        db.execute(
+            "INSERT INTO qr_payments(id,uid,plan,amount,qr_id,expires,status) VALUES(?, 'alice', ?, ?, ?, ?, ?)",
+            (attempt["id"], plan, amount, qr_id, attempt["expires"], "pending" if qr_id else "unknown"),
+        )
+    return attempt
 
-    async def provider(method, path, payload=None):
-        requests.append((method, path, payload))
-        return {"id": "qr_Test123", "image_url": "https://rzp.io/i/synthetic", **payload, "status": "active"}
 
-    monkeypatch.setattr(qr_billing, "razorpay", provider)
-    return requests
+def recorded_qr_expiry():
+    with accounts.database() as db:
+        return db.execute("SELECT qr_paid_until FROM users WHERE id='alice'").fetchone()[0]
 
 
 def sign(event):
@@ -81,30 +86,17 @@ def paid_event(attempt, amount, created_at=None):
     }
 
 
-@pytest.mark.parametrize("plan,amount", [("monthly", 10000), ("yearly", 100000)])
-def test_fixed_price_five_minute_qr_and_account_isolation(client, monkeypatch, plan, amount):
-    calls = mock_provider(monkeypatch)
+def test_legacy_payment_status_is_private_to_owner(client):
     login(client, "alice")
-    before = int(time.time())
-    response = client.post("/api/billing/qr", json={"plan": plan})
-    assert response.status_code == 200
-    result = response.json()
-    body = calls[0][2]
-    assert body["payment_amount"] == amount and result["amount"] == amount
-    assert body["fixed_amount"] is True and body["usage"] == "single_use"
-    assert before + 300 <= body["close_by"] <= int(time.time()) + 300
-    assert body["notes"]["clipstudio_payment"] == result["id"]
-    assert client.post("/api/billing/qr", json={"plan": plan}).json()["id"] == result["id"]
-    assert len(calls) == 1
+    result = prior_payment()
+    assert client.get("/api/billing/qr/" + result["id"]).json()["status"] == "pending"
     login(client, "bob")
     assert client.get("/api/billing/qr/" + result["id"]).status_code == 404
-    assert client.post("/api/billing/qr", json={"plan": "invalid"}).status_code == 422
 
 
-def test_payment_requires_verified_matching_capture_and_is_idempotent(client, monkeypatch):
-    mock_provider(monkeypatch)
+def test_payment_requires_verified_matching_capture_and_is_idempotent(client):
     login(client, "alice")
-    result = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
+    result = prior_payment()
     event = paid_event(result["id"], result["amount"])
     body, headers = sign(event)
     assert client.post("/api/billing/razorpay/webhook", content=body).status_code == 400
@@ -113,11 +105,11 @@ def test_payment_requires_verified_matching_capture_and_is_idempotent(client, mo
     assert (
         client.post("/api/billing/razorpay/webhook", content=wrong, headers=wrong_headers).status_code == 400
     )
-    assert client.get("/api/me").json()["unlimited"] is False
+    assert recorded_qr_expiry() == 0
     assert client.post("/api/billing/razorpay/webhook", content=body, headers=headers).status_code == 200
     status = client.get("/api/billing/qr/" + result["id"]).json()
     assert status["status"] == "paid"
-    assert client.get("/api/me").json()["unlimited"] is True
+    assert recorded_qr_expiry() > time.time()
     assert client.post("/api/billing/razorpay/webhook", content=body, headers=headers).status_code == 200
     assert client.get("/api/billing/qr/" + result["id"]).json()["paid_until"] == status["paid_until"]
 
@@ -126,21 +118,19 @@ def test_payment_requires_verified_matching_capture_and_is_idempotent(client, mo
     "field,value",
     [("currency", "USD"), ("status", "authorized"), ("captured", False), ("created_at", 9999999999)],
 )
-def test_invalid_payment_never_activates(client, monkeypatch, field, value):
-    mock_provider(monkeypatch)
+def test_invalid_payment_never_activates(client, field, value):
     login(client, "alice")
-    result = client.post("/api/billing/qr", json={"plan": "yearly"}).json()
+    result = prior_payment("yearly")
     event = paid_event(result["id"], result["amount"])
     event["payload"]["payment"]["entity"][field] = value
     body, headers = sign(event)
     assert client.post("/api/billing/razorpay/webhook", content=body, headers=headers).status_code == 400
-    assert client.get("/api/me").json()["unlimited"] is False
+    assert recorded_qr_expiry() == 0
 
 
 def test_expired_qr_but_delayed_valid_payment_is_processed(client, monkeypatch):
-    mock_provider(monkeypatch)
     login(client, "alice")
-    result = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
+    result = prior_payment()
     actual = int(time.time())
     monkeypatch.setattr(qr_billing.time, "time", lambda: result["expires"] + 10)
     assert client.get("/api/billing/qr/" + result["id"]).json()["status"] == "expired"
@@ -156,54 +146,17 @@ def test_calendar_periods_handle_month_end_and_leap_year():
     assert datetime.fromtimestamp(qr_billing.add_months(d, 12), UTC).day == 28
 
 
-def test_missing_payment_configuration_is_closed(client, monkeypatch):
-    monkeypatch.delenv("RAZORPAY_WEBHOOK_SECRET")
+def test_capture_of_previous_qr_with_unknown_provider_outcome(client):
     login(client, "alice")
-    assert client.get("/api/config").json()["payments_ready"] is False
-    assert client.post("/api/billing/qr", json={"plan": "monthly"}).status_code == 503
-
-
-def test_captured_webhook_before_qr_creation_response(client, monkeypatch):
-    login(client, "alice")
-
-    async def provider(method, path, payload=None):
-        attempt_id = payload["notes"]["clipstudio_payment"]
-        body, headers = sign(paid_event(attempt_id, payload["payment_amount"]))
-        assert qr_billing.webhook(body, headers["x-razorpay-signature"]) == {"received": True}
-        return {"id": "qr_Test123", "image_url": "https://rzp.io/i/synthetic", **payload, "status": "active"}
-
-    monkeypatch.setattr(qr_billing, "razorpay", provider)
-    result = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
-    assert client.get("/api/billing/qr/" + result["id"]).json()["status"] == "paid"
-    assert client.get("/api/me").json()["unlimited"] is True
-
-
-def test_legacy_stripe_cancellation_does_not_remove_qr_access(client, monkeypatch):
-    mock_provider(monkeypatch)
-    login(client, "alice")
-    result = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
+    result = prior_payment(qr_id=None)
     body, headers = sign(paid_event(result["id"], result["amount"]))
     assert client.post("/api/billing/razorpay/webhook", content=body, headers=headers).status_code == 200
-    with accounts.database() as db:
-        db.execute("UPDATE users SET paid_until=0 WHERE id='alice'")
-    assert client.get("/api/me").json()["unlimited"] is True
+    assert client.get("/api/billing/qr/" + result["id"]).json()["status"] == "paid"
 
 
-def test_invalid_provider_qr_not_displayed(client, monkeypatch):
+def test_unknown_or_mismatched_qr_cannot_activate(client):
     login(client, "alice")
-
-    async def provider(method, path, payload=None):
-        return {"id": "qr_Test123", "image_url": "https://evil.example/qr", **payload}
-
-    monkeypatch.setattr(qr_billing, "razorpay", provider)
-    assert client.post("/api/billing/qr", json={"plan": "monthly"}).status_code == 502
-    assert client.get("/api/me").json()["unlimited"] is False
-
-
-def test_unknown_or_mismatched_qr_cannot_activate(client, monkeypatch):
-    mock_provider(monkeypatch)
-    login(client, "alice")
-    result = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
+    result = prior_payment()
     event = paid_event(result["id"], result["amount"])
     event["payload"]["qr_code"]["entity"]["id"] = "qr_Other"
     body, headers = sign(event)
@@ -212,15 +165,14 @@ def test_unknown_or_mismatched_qr_cannot_activate(client, monkeypatch):
     event["payload"]["qr_code"]["entity"]["notes"]["clipstudio_payment"] = "f" * 32
     body, headers = sign(event)
     assert client.post("/api/billing/razorpay/webhook", content=body, headers=headers).status_code == 400
-    assert client.get("/api/me").json()["unlimited"] is False
+    assert recorded_qr_expiry() == 0
 
 
 def test_existing_subscription_cancellation_does_not_cancel_paid_qr(client, monkeypatch):
     from app import billing
 
-    mock_provider(monkeypatch)
     login(client, "alice")
-    result = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
+    result = prior_payment()
     body, headers = sign(paid_event(result["id"], result["amount"]))
     assert client.post("/api/billing/razorpay/webhook", content=body, headers=headers).status_code == 200
     with accounts.database() as db:
@@ -247,38 +199,4 @@ def test_existing_subscription_cancellation_does_not_cancel_paid_qr(client, monk
         ).status_code
         == 200
     )
-    assert client.get("/api/me").json()["unlimited"] is True
-
-
-def test_fresh_qr_after_expiry(client, monkeypatch):
-    login(client, "alice")
-    calls = []
-
-    async def provider(method, path, payload=None):
-        calls.append(payload)
-        return {"id": f"qr_Test{len(calls)}", "image_url": "https://rzp.io/i/synthetic", **payload}
-
-    monkeypatch.setattr(qr_billing, "razorpay", provider)
-    first = client.post("/api/billing/qr", json={"plan": "monthly"}).json()
-    monkeypatch.setattr(qr_billing.time, "time", lambda: first["expires"] + 1)
-    assert client.get("/api/billing/qr/" + first["id"]).json()["status"] == "expired"
-    second = client.post("/api/billing/qr", json={"plan": "yearly"}).json()
-    assert second["id"] != first["id"]
-    assert second["amount"] == 100000
-    assert len(calls) == 2
-
-
-def test_unknown_provider_outcome_does_not_create_overlapping_qrs(client, monkeypatch):
-    from fastapi import HTTPException
-
-    login(client, "alice")
-    calls = []
-
-    async def provider(method, path, payload=None):
-        calls.append(payload)
-        raise HTTPException(502, "Timeout")
-
-    monkeypatch.setattr(qr_billing, "razorpay", provider)
-    assert client.post("/api/billing/qr", json={"plan": "monthly"}).status_code == 502
-    assert client.post("/api/billing/qr", json={"plan": "monthly"}).status_code == 409
-    assert len(calls) == 1
+    assert recorded_qr_expiry() > time.time()

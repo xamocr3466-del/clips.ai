@@ -6,7 +6,6 @@ services:
     environment:
       CLIPSTUDIO_DATA: /var/lib/clipstudio
       HF_HOME: /var/lib/clipstudio-models
-      CLIPSTUDIO_LOCAL_MODE: "0"
     volumes:
       - clipstudio-data:/var/lib/clipstudio
       - clipstudio-models:/var/lib/clipstudio-models
